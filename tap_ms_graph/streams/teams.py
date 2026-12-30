@@ -1,20 +1,22 @@
 from typing import Dict, Iterator, List
 from singer import get_logger
-from tap_ms_graph.streams.abstracts import FullTableStream
+from tap_ms_graph.streams.groups import Groups
 
 LOGGER = get_logger()
 
 
-class Teams(FullTableStream):
+class Teams(Groups):
     tap_stream_id = "teams"
     key_properties = ["id"]
-    replication_method = "FULL_TABLE"
-    replication_keys = []
+    replication_method = "INCREMENTAL"
+    replication_keys = ["createdDateTime"]
     data_key = "value"
-    params = "$filter=resourceProvisioningOptions/Any(x:x eq 'Team')"
+    children = []
     path = "groups"
 
-
-    def get_url_endpoint(self, parent_obj: Dict = None) -> str:
-        """Constructs the API endpoint URL for fetching teams."""
-        return f"{self.client.base_url}/{self.path}?{Teams.params}"
+    def update_params(self, **kwargs) -> None:
+        super().update_params(**kwargs)
+        team_filter = "resourceProvisioningOptions/Any(x:x eq 'Team')"
+        if "$filter" in self.params:
+            team_filter = f"{team_filter} and {self.params['$filter']}"
+        self.params["$filter"] = team_filter

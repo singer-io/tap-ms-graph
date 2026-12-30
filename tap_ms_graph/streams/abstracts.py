@@ -10,6 +10,7 @@ from singer import (
     write_schema,
     metadata
 )
+from singer.utils import strftime, strptime_to_utc
 from tap_ms_graph.exceptions import MsGraphNotFoundError
 
 LOGGER = get_logger()
@@ -201,8 +202,14 @@ class BaseStream(ABC):
 class IncrementalStream(BaseStream):
     """Base Class for Incremental Stream."""
 
+    def update_params(self, **kwargs) -> None:
+        bookmark = strftime(strptime_to_utc(kwargs.pop("updated_since")))
+        include_all_parents = kwargs.pop("include_all_parents", False)
+        super().update_params(**kwargs)
+        if not include_all_parents:
+            self.params["$filter"] = f"{self.replication_keys[0]} ge {bookmark}"
 
-    def get_bookmark(self, state: dict, stream: str, key: Any = None) -> int:
+    def get_bookmark(self, state: dict, stream: str, key: Any = None) -> str:
         """A wrapper for singer.get_bookmark to deal with compatibility for
         bookmark values or start values."""
         return get_bookmark(
@@ -219,7 +226,7 @@ class IncrementalStream(BaseStream):
             return state
 
         current_bookmark = get_bookmark(state, stream, key or self.replication_keys[0], self.client.config["start_date"])
-        value = max(current_bookmark, value)
+        value = max(current_bookmark, value, key=strptime_to_utc)
         return write_bookmark(
             state, stream, key or self.replication_keys[0], value
         )
@@ -232,9 +239,16 @@ class IncrementalStream(BaseStream):
         parent_obj: Dict = None,
     ) -> Dict:
         """Implementation for `type: Incremental` stream."""
-        bookmark_date = self.get_bookmark(state, self.tap_stream_id)
+        bookmark_key = self.replication_keys[0]
+        if self.parent and parent_obj:
+            bookmark_key = f"{bookmark_key}:{parent_obj['id']}"
+        bookmark_date = self.get_bookmark(state, self.tap_stream_id, key=bookmark_key)
+        bookmark_timestamp = strptime_to_utc(bookmark_date)
         current_max_bookmark_date = bookmark_date
-        self.update_params(updated_since=bookmark_date)
+        self.params = {}
+        self.update_params(
+            updated_since=bookmark_date, include_all_parents=bool(self.child_to_sync)
+        )
         self.url_endpoint = self.get_url_endpoint(parent_obj)
 
         with metrics.record_counter(self.tap_stream_id) as counter:
@@ -244,20 +258,28 @@ class IncrementalStream(BaseStream):
                     record, self.schema, self.metadata
                 )
 
-                record_timestamp = transformed_record[self.replication_keys[0]]
-                if record_timestamp >= bookmark_date:
+                record_date = transformed_record.get(self.replication_keys[0])
+                if record_date is None:
+                    raise ValueError(
+                        f"Missing {self.replication_keys[0]} for stream "
+                        f"'{self.tap_stream_id}', record '{record.get('id')}'"
+                    )
+                record_timestamp = strptime_to_utc(record_date)
+                if record_timestamp >= bookmark_timestamp:
                     if self.is_selected():
                         write_record(self.tap_stream_id, transformed_record)
                         counter.increment()
 
                     current_max_bookmark_date = max(
-                        current_max_bookmark_date, record_timestamp
+                        current_max_bookmark_date, record_date, key=strptime_to_utc
                     )
 
-                    for child in self.child_to_sync:
-                        child.sync(state=state, transformer=transformer, parent_obj=record)
+                for child in self.child_to_sync:
+                    child.sync(state=state, transformer=transformer, parent_obj=record)
 
-            state = self.write_bookmark(state, self.tap_stream_id, value=current_max_bookmark_date)
+            state = self.write_bookmark(
+                state, self.tap_stream_id, key=bookmark_key, value=current_max_bookmark_date
+            )
             return counter.value
 
 

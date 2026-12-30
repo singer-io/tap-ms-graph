@@ -181,7 +181,7 @@ class Client:
             Dict,List,None: Returns a `Json Parsed` HTTP Response or None if exception
         """
         with metrics.http_request_timer(endpoint) as timer:
-            LOGGER.debug("Ms-Graph Api endpoint: %s, %s", method, endpoint)
+            LOGGER.info("Ms-Graph Api endpoint: %s, %s, %s", method, endpoint, kwargs)
             response = self._session.request(method, endpoint, **kwargs)
             raise_for_error(response)
 
