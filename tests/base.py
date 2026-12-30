@@ -34,9 +34,9 @@ class MS_GraphBaseTest(BaseCase):
         return {
             "applications": {
                 cls.PRIMARY_KEYS: { "id" },
-                cls.REPLICATION_METHOD: cls.FULL_TABLE,
-                cls.REPLICATION_KEYS: set(),
-                cls.OBEYS_START_DATE: False,
+                cls.REPLICATION_METHOD: cls.INCREMENTAL,
+                cls.REPLICATION_KEYS: { "createdDateTime" },
+                cls.OBEYS_START_DATE: True,
                 cls.API_LIMIT: 999
             },
             "audit_logs_directory": {
@@ -83,9 +83,9 @@ class MS_GraphBaseTest(BaseCase):
             },
             "groups": {
                 cls.PRIMARY_KEYS: { "id" },
-                cls.REPLICATION_METHOD: cls.FULL_TABLE,
-                cls.REPLICATION_KEYS: set(),
-                cls.OBEYS_START_DATE: False,
+                cls.REPLICATION_METHOD: cls.INCREMENTAL,
+                cls.REPLICATION_KEYS: { "createdDateTime" },
+                cls.OBEYS_START_DATE: True,
                 cls.API_LIMIT: 999
             },
             "service_principals": {
@@ -97,9 +97,9 @@ class MS_GraphBaseTest(BaseCase):
             },
             "teams": {
                 cls.PRIMARY_KEYS: { "id" },
-                cls.REPLICATION_METHOD: cls.FULL_TABLE,
-                cls.REPLICATION_KEYS: set(),
-                cls.OBEYS_START_DATE: False,
+                cls.REPLICATION_METHOD: cls.INCREMENTAL,
+                cls.REPLICATION_KEYS: { "createdDateTime" },
+                cls.OBEYS_START_DATE: True,
                 cls.API_LIMIT: 999
             },
             "team_member": {

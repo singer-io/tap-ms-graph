@@ -13,3 +13,7 @@ class Chats(FullTableStream):
     data_key = "value"
     path = "chats"
     children = ["chat_messages"]
+
+    def update_params(self, **kwargs) -> None:
+        super().update_params(**kwargs)
+        self.params["$top"] = min(self.page_size, 50)

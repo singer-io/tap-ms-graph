@@ -3,10 +3,17 @@ import pytest
 from unittest.mock import MagicMock, patch, call
 
 from singer import metadata as singer_metadata
+from singer import Transformer
 
 from tap_ms_graph.streams.abstracts import FullTableStream
+from tap_ms_graph.streams.applications import Applications
+from tap_ms_graph.streams.audit_logs_signins import AuditLogsSignins
+from tap_ms_graph.streams.chat_messages import ChatMessages
+from tap_ms_graph.streams.chats import Chats
+from tap_ms_graph.schema import get_schemas
 from tap_ms_graph.streams.users import Users
 from tap_ms_graph.streams.groups import Groups
+from tap_ms_graph.streams.teams import Teams
 from tap_ms_graph.streams.group_member import GroupMember
 from tap_ms_graph.exceptions import (
     MsGraphForbiddenError,
@@ -405,15 +412,15 @@ class TestFullTableSyncAdditional:
         assert mock_write_record.call_count == 3
 
     @patch("tap_ms_graph.streams.abstracts.write_record")
-    def test_sync_groups_stream(self, mock_write_record):
-        """Groups (a different top-level stream) syncs correctly."""
+    def test_sync_users_stream(self, mock_write_record):
+        """A top-level full-table stream syncs correctly."""
         client = make_client()
         entry = make_catalog_entry(selected=True)
         client.get.return_value = {
             "value": [{"id": "g1"}, {"id": "g2"}, {"id": "g3"}]
         }
 
-        stream = Groups(client, entry)
+        stream = Users(client, entry)
         from singer import Transformer
         with Transformer() as transformer:
             count = stream.sync(state={}, transformer=transformer)
@@ -507,6 +514,277 @@ class TestFullTableSyncAdditional:
 
         assert count == 5
         assert client.get.call_count == 3
+
+
+# ---------------------------------------------------------------------------
+# Tests: Applications incremental sync
+# ---------------------------------------------------------------------------
+
+class TestApplicationsIncremental:
+    def make_stream(self):
+        schemas, metadata = get_schemas()
+        entry = make_catalog_entry(schema_dict=schemas["applications"])
+        mdata = singer_metadata.to_map(metadata["applications"])
+        entry.metadata = singer_metadata.to_list(
+            singer_metadata.write(mdata, (), "selected", True)
+        )
+        client = make_client()
+        return Applications(client, entry), client
+
+    def test_discovery_marks_created_date_automatic(self):
+        _, metadata = get_schemas()
+        mdata = singer_metadata.to_map(metadata["applications"])
+        assert mdata[()]["forced-replication-method"] == "INCREMENTAL"
+        assert mdata[()]["valid-replication-keys"] == ["createdDateTime"]
+        assert mdata[("properties", "createdDateTime")]["inclusion"] == "automatic"
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_first_sync_tracks_max_across_unordered_pages(self, mock_write):
+        stream, client = self.make_stream()
+        next_link = f"{client.base_url}/applications?$skiptoken=page2"
+        client.get.side_effect = [
+            {
+                "value": [
+                    {"id": "newest", "createdDateTime": "2024-03-01T00:00:00Z"},
+                    {"id": "boundary", "createdDateTime": client.config["start_date"]},
+                ],
+                "@odata.nextLink": next_link,
+            },
+            {"value": [{"id": "older", "createdDateTime": "2024-02-01T00:00:00Z"}]},
+        ]
+        state = {}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 3
+
+        assert client.get.call_args_list[0].args[1] == {
+            "$top": 10,
+            "$filter": "createdDateTime ge 2024-01-01T00:00:00.000000Z",
+        }
+        assert client.get.call_args_list[1].args[:2] == (next_link, {})
+        assert state["bookmarks"]["applications"] == {
+            "createdDateTime": "2024-03-01T00:00:00.000000Z"
+        }
+        assert mock_write.call_count == 3
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_incremental_uses_bookmark_and_includes_equal_timestamp(self, mock_write):
+        stream, client = self.make_stream()
+        state = {"bookmarks": {"applications": {"createdDateTime": "2024-02-01T00:00:00Z"}}}
+        client.get.return_value = {"value": [
+            {"id": "old", "createdDateTime": "2024-01-31T23:59:59Z"},
+            {"id": "same", "createdDateTime": "2024-02-01T00:00:00Z"},
+            {"id": "new", "createdDateTime": "2024-02-01T00:00:00.100Z"},
+        ]}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 2
+
+        assert client.get.call_args.args[1]["$filter"] == (
+            "createdDateTime ge 2024-02-01T00:00:00.000000Z"
+        )
+        assert [c.args[1]["id"] for c in mock_write.call_args_list] == ["same", "new"]
+        assert state["bookmarks"]["applications"]["createdDateTime"] == (
+            "2024-02-01T00:00:00.100000Z"
+        )
+
+    @pytest.mark.parametrize("bookmark", [None, "2024-02-01T00:00:00Z"])
+    def test_empty_sync_preserves_lower_bound(self, bookmark):
+        stream, client = self.make_stream()
+        state = {} if bookmark is None else {
+            "bookmarks": {"applications": {"createdDateTime": bookmark}}
+        }
+        client.get.return_value = {"value": []}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 0
+        assert state["bookmarks"]["applications"]["createdDateTime"] == (
+            bookmark or client.config["start_date"]
+        )
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_offset_bookmark_compares_chronologically(self, mock_write):
+        stream, client = self.make_stream()
+        state = {"bookmarks": {"applications": {
+            "createdDateTime": "2024-02-01T02:00:00+02:00"
+        }}}
+        client.get.return_value = {"value": [
+            {"id": "new", "createdDateTime": "2024-02-01T00:30:00Z"}
+        ]}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 1
+        assert client.get.call_args.args[1]["$filter"] == (
+            "createdDateTime ge 2024-02-01T00:00:00.000000Z"
+        )
+        assert state["bookmarks"]["applications"]["createdDateTime"] == (
+            "2024-02-01T00:30:00.000000Z"
+        )
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_page_failure_does_not_advance_bookmark(self, mock_write):
+        stream, client = self.make_stream()
+        state = {"bookmarks": {"applications": {
+            "createdDateTime": "2024-01-01T00:00:00Z"
+        }}}
+        client.get.side_effect = [
+            {
+                "value": [{"id": "1", "createdDateTime": "2024-03-01T00:00:00Z"}],
+                "@odata.nextLink": f"{client.base_url}/applications?$skiptoken=page2",
+            },
+            MsGraphInternalServerError("page failed"),
+        ]
+        with Transformer() as transformer, pytest.raises(MsGraphInternalServerError):
+            stream.sync(state, transformer)
+        assert state["bookmarks"]["applications"]["createdDateTime"] == (
+            "2024-01-01T00:00:00Z"
+        )
+
+    @pytest.mark.parametrize("record", [{"id": "1"}, {"id": "1", "createdDateTime": None}])
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_missing_timestamp_fails_without_advancing(self, mock_write, record):
+        stream, client = self.make_stream()
+        client.get.return_value = {"value": [record]}
+        state = {}
+        with Transformer() as transformer, pytest.raises(ValueError, match="createdDateTime"):
+            stream.sync(state, transformer)
+        assert "bookmarks" not in state
+        mock_write.assert_not_called()
+
+
+class TestSigninsIncremental:
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_start_date_bookmark_and_discovery(self, mock_write):
+        schemas, metadata = get_schemas()
+        mdata = singer_metadata.to_map(metadata["audit_logs_signins"])
+        assert mdata[()]["forced-replication-method"] == "INCREMENTAL"
+        assert mdata[()]["valid-replication-keys"] == ["createdDateTime"]
+        assert mdata[("properties", "createdDateTime")]["inclusion"] == "automatic"
+        entry = make_catalog_entry(schema_dict=schemas["audit_logs_signins"])
+        entry.metadata = singer_metadata.to_list(
+            singer_metadata.write(mdata, (), "selected", True)
+        )
+        client = make_client()
+        client.get.side_effect = [
+            {"value": [
+                {"id": "new", "createdDateTime": "2024-03-01T00:00:00Z"},
+                {"id": "older", "createdDateTime": "2024-02-01T00:00:00Z"},
+            ]},
+            {"value": [{"id": "new", "createdDateTime": "2024-03-01T00:00:00Z"}]},
+        ]
+        state = {}
+        with Transformer() as transformer:
+            assert AuditLogsSignins(client, entry).sync(state, transformer) == 2
+            assert AuditLogsSignins(client, entry).sync(state, transformer) == 1
+
+        assert client.get.call_args_list[0].args[1]["$filter"] == (
+            "createdDateTime ge 2024-01-01T00:00:00.000000Z"
+        )
+        assert client.get.call_args_list[1].args[1]["$filter"] == (
+            "createdDateTime ge 2024-03-01T00:00:00.000000Z"
+        )
+        assert state["bookmarks"]["audit_logs_signins"]["createdDateTime"] == (
+            "2024-03-01T00:00:00.000000Z"
+        )
+        assert mock_write.call_count == 3
+
+
+@pytest.mark.parametrize("stream_cls", [Groups, Teams])
+class TestGroupIncremental:
+    def make_stream(self, stream_cls):
+        schemas, metadata = get_schemas()
+        name = stream_cls.tap_stream_id
+        entry = make_catalog_entry(schema_dict=schemas[name])
+        mdata = singer_metadata.to_map(metadata[name])
+        assert mdata[()]["forced-replication-method"] == "INCREMENTAL"
+        assert mdata[()]["valid-replication-keys"] == ["createdDateTime"]
+        entry.metadata = singer_metadata.to_list(
+            singer_metadata.write(mdata, (), "selected", True)
+        )
+        client = make_client()
+        return stream_cls(client, entry), client
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_advanced_filter_and_bookmark(self, mock_write, stream_cls):
+        stream, client = self.make_stream(stream_cls)
+        client.get.return_value = {"value": [
+            {"id": "1", "createdDateTime": "2024-02-01T00:00:00Z"}
+        ]}
+        state = {}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 1
+        params = client.get.call_args.args[1]
+        assert params["$count"] == "true"
+        assert "createdDateTime ge 2024-01-01T00:00:00.000000Z" in params["$filter"]
+        assert ("resourceProvisioningOptions" in params["$filter"]) == (stream_cls is Teams)
+        assert client.get.call_args.args[2]["ConsistencyLevel"] == "eventual"
+        assert state["bookmarks"][stream_cls.tap_stream_id]["createdDateTime"] == (
+            "2024-02-01T00:00:00.000000Z"
+        )
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_child_visits_older_parents(self, mock_write, stream_cls):
+        stream, client = self.make_stream(stream_cls)
+        child = MagicMock()
+        stream.child_to_sync = [child]
+        state = {"bookmarks": {stream_cls.tap_stream_id: {
+            "createdDateTime": "2024-02-01T00:00:00Z"
+        }}}
+        client.get.return_value = {"value": [
+            {"id": "old", "createdDateTime": "2024-01-15T00:00:00Z"},
+            {"id": "new", "createdDateTime": "2024-03-01T00:00:00Z"},
+        ]}
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer) == 1
+        params = client.get.call_args.args[1]
+        assert "createdDateTime" not in params.get("$filter", "")
+        if stream_cls is Teams:
+            assert params["$filter"] == "resourceProvisioningOptions/Any(x:x eq 'Team')"
+        assert [c.kwargs["parent_obj"]["id"] for c in child.sync.call_args_list] == [
+            "old", "new"
+        ]
+        assert [c.args[1]["id"] for c in mock_write.call_args_list] == ["new"]
+
+
+class TestChatMessagesIncremental:
+    def test_parent_chat_page_size_is_capped(self):
+        client = make_client()
+        client.config["page_size"] = 999
+        stream = Chats(client, make_catalog_entry())
+        stream.update_params()
+        assert stream.params["$top"] == 50
+
+    @patch("tap_ms_graph.streams.abstracts.write_record")
+    def test_bookmarks_are_per_chat_and_boundary_is_included(self, mock_write):
+        schemas, metadata = get_schemas()
+        mdata = singer_metadata.to_map(metadata["chat_messages"])
+        assert mdata[()]["valid-replication-keys"] == ["lastModifiedDateTime"]
+        entry = make_catalog_entry(schema_dict=schemas["chat_messages"])
+        entry.metadata = singer_metadata.to_list(
+            singer_metadata.write(mdata, (), "selected", True)
+        )
+        client = make_client()
+        client.config["page_size"] = 999
+        client.get.side_effect = [
+            {"value": [{"id": "a", "lastModifiedDateTime": "2024-03-01T00:00:00Z"}]},
+            {"value": [{"id": "b", "lastModifiedDateTime": "2024-02-01T00:00:00Z"}]},
+            {"value": [{"id": "a", "lastModifiedDateTime": "2024-03-01T00:00:00Z"}]},
+        ]
+        state = {}
+        stream = ChatMessages(client, entry)
+        with Transformer() as transformer:
+            assert stream.sync(state, transformer, {"id": "chat-a"}) == 1
+            assert stream.sync(state, transformer, {"id": "chat-b"}) == 1
+            assert stream.sync(state, transformer, {"id": "chat-a"}) == 1
+        first, second, third = client.get.call_args_list
+        assert first.args[1]["$filter"] == "lastModifiedDateTime gt 2023-12-31T23:59:59.000000Z"
+        assert second.args[1]["$filter"] == first.args[1]["$filter"]
+        assert third.args[1]["$filter"] == "lastModifiedDateTime gt 2024-02-29T23:59:59.000000Z"
+        assert third.args[1]["$orderby"] == "lastModifiedDateTime desc"
+        assert third.args[1]["$top"] == 50
+        assert first.args[0].endswith("/chats/chat-a/messages")
+        assert second.args[0].endswith("/chats/chat-b/messages")
+        assert state["bookmarks"]["chat_messages"] == {
+            "lastModifiedDateTime:chat-a": "2024-03-01T00:00:00.000000Z",
+            "lastModifiedDateTime:chat-b": "2024-02-01T00:00:00.000000Z",
+        }
+        assert mock_write.call_count == 3
 
 
 # ---------------------------------------------------------------------------

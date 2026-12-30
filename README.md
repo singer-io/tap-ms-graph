@@ -54,6 +54,8 @@ This tap:
 
 - Outputs the schema for each resource
 - FULL_TABLE replication pulls all records from the source every time
+- Applications, sign-in audit logs, groups, teams, and chat messages use
+  INCREMENTAL replication.
 
 
 ## Streams
@@ -62,7 +64,21 @@ This tap:
 [applications](https://learn.microsoft.com/en-us/graph/api/application-list)
 - Data Key = value
 - Primary keys: ['id']
-- Replication strategy: FULL_TABLE
+- Replication strategy: INCREMENTAL
+- Replication key: `createdDateTime`
+- The first sync filters with `createdDateTime ge start_date`. Later syncs use
+  the saved bookmark instead of `start_date`.
+- The maximum `createdDateTime` from fetched pages is saved after the stream sync.
+  Empty results retain the previous bookmark (or `start_date`). A 404 is logged
+  and skipped, so a 404 on a later page can advance the bookmark despite missing
+  records.
+- Records equal to the bookmark are fetched again to avoid missing applications
+  with the same creation timestamp.
+- Only newly created applications are captured; updates and deletions of existing
+  applications are not captured. Applications without a `createdDateTime` do not
+  match the date filter.
+- When upgrading from FULL_TABLE, regenerate the catalog and retain
+  `createdDateTime` as an automatic field.
 
 [audit_logs_directory](https://learn.microsoft.com/en-us/graph/api/directoryaudit-list)
 - Data Key = value
@@ -72,7 +88,11 @@ This tap:
 [audit_logs_signins](https://learn.microsoft.com/en-us/graph/api/signin-list)
 - Data Key = value
 - Primary keys: ['id']
-- Replication strategy: FULL_TABLE
+- Replication strategy: INCREMENTAL
+- Replication key: `createdDateTime`
+- The first sync uses `start_date`; later syncs use the maximum returned
+  `createdDateTime` as a bookmark. Equal timestamps are fetched again.
+- Microsoft Graph only returns sign-ins within the tenant's retention period.
 
 [calendar_events](https://learn.microsoft.com/en-us/graph/api/user-list-events)
 - Data Key = value
@@ -87,7 +107,14 @@ This tap:
 [chat_messages](https://learn.microsoft.com/en-us/graph/api/chat-list-messages)
 - Data Key = value
 - Primary keys: ['id']
-- Replication strategy: FULL_TABLE
+- Replication strategy: INCREMENTAL
+- Replication key: `lastModifiedDateTime`
+- Bookmarks are saved per chat. The filter overlaps the bookmark by one second
+  and records at the bookmark are emitted again. This captures changes to
+  messages in chats enumerated by the parent stream.
+- The current parent endpoint `/chats` requires delegated permissions; the tap's
+  client-credentials authentication uses application permissions. Chat discovery
+  therefore requires a compatible authentication and parent endpoint.
 
 [chats](https://learn.microsoft.com/en-us/graph/api/chat-list)
 - Data Key = value
@@ -142,7 +169,10 @@ This tap:
 [groups](https://learn.microsoft.com/en-us/graph/api/group-list)
 - Data Key = value
 - Primary keys: ['id']
-- Replication strategy: FULL_TABLE
+- Replication strategy: INCREMENTAL
+- Replication key: `createdDateTime`
+- When group members or owners are selected, all groups are fetched to ensure
+  older groups' children are visited.
 
 [mail_messages](https://learn.microsoft.com/en-us/graph/api/user-list-messages)
 - Data Key = value
@@ -162,7 +192,13 @@ This tap:
 [teams](https://learn.microsoft.com/en-us/graph/api/group-list?view=graph-rest-1.0&tabs=http#list-groups)
 - Data Key = value
 - Primary keys: ['id']
-- Replication strategy: FULL_TABLE
+- Replication strategy: INCREMENTAL
+- Replication key: `createdDateTime` of the underlying group.
+
+Groups and teams use Graph's eventually consistent advanced query index. Newly
+created groups may appear late and can be missed if their creation timestamp is
+older than the saved bookmark. Creation-time replication does not capture later
+updates or deletions. Regenerate the catalog when upgrading from FULL_TABLE.
 
 [users](https://learn.microsoft.com/en-us/graph/api/user-list)
 - Data Key = value
@@ -258,6 +294,19 @@ This tap:
     ```bash
     > tap-ms-graph --config tap_config.json --catalog catalog.json | target-stitch --config target_config.json --dry-run > state.json
     > tail -1 state.json > state.json.tmp && mv state.json.tmp state.json
+    ```
+
+    For applications, pass the saved state into subsequent runs with
+    `--state state.json`. The bookmark in Singer STATE messages has this shape:
+
+    ```json
+    {
+        "bookmarks": {
+            "applications": {
+                "createdDateTime": "2026-12-15T10:30:00.000000Z"
+            }
+        }
+    }
     ```
 
 6. Test the Tap
